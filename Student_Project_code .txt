@@ -1,0 +1,639 @@
+<!--======================requirements.txt===================================================--->
+fastapi
+uvicorn
+pydantic
+sqlalchemy
+pymysql
+
+<!--======================sql_code.sql============================================================--->
+CREATE DATABASE IF NOT EXISTS student_result;
+
+
+
+
+<!--======================main.py==================================================================--->
+
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+
+from controller.student_controller import router
+from database import Base, engine
+from model.student_model import Student  # create_all student_tables
+
+app = FastAPI()
+
+# index.html - browser theke  API-k call korete lage
+app.add_middleware(
+    CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"]
+)
+
+Base.metadata.create_all(engine)
+app.include_router(router)
+
+
+
+<!--======================database============================================================--->
+from sqlalchemy import create_engine
+from sqlalchemy.orm import declarative_base, sessionmaker
+
+# mysql+pymysql://<user>:<password>@<host>:<port>/<database>
+DATABASE_URL = "mysql+pymysql://root:root@localhost:3306/student_result"
+engine = create_engine(DATABASE_URL)
+SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+Base = declarative_base()
+
+
+
+
+
+
+
+<!--======================schema.py======================================================--->
+
+from typing import Optional
+
+from pydantic import BaseModel, ConfigDict, EmailStr, Field
+
+
+# POST: frontend  data sends to the server
+class StudentCreate(BaseModel):
+    name: str = Field(max_length=100)
+    age: int = Field(ge=18, le=30)
+    email: EmailStr = Field(max_length=150)
+    roll: int
+    session: str = Field(max_length=20)
+    english_score: int = Field(ge=0, le=100)
+    math_score: int = Field(ge=0, le=100)
+    history_score: int = Field(ge=0, le=100)
+
+
+# PATCH: updating data
+class StudentUpdate(BaseModel):
+    name: Optional[str] = Field(default=None, max_length=100)
+    email: Optional[EmailStr] = Field(default=None, max_length=150)
+    english_score: Optional[int] = Field(default=None, ge=0, le=100)
+    math_score: Optional[int] = Field(default=None, ge=0, le=100)
+    history_score: Optional[int] = Field(default=None, ge=0, le=100)
+
+
+# Frontend-showing data to all_student  or defined id
+class StudentResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    roll: int
+    name: str
+    age: int
+    email: str
+    session: str
+    english_score: int
+    math_score: int
+    history_score: int
+    #calculate by method and return to all/id 
+    total: int = 0
+    average: float = 0
+    comment: str = ""
+
+<!--======================student_service.py======================================================--->
+from fastapi import HTTPException, status
+
+from model.student_model import Student
+from repository.student_repository import StudentRepository
+from schema import StudentCreate, StudentResponse, StudentUpdate
+
+
+# হিসাব ও নিয়মকানুন (average, comment, roll আছে কি না)
+class StudentService:
+    def __init__(self):
+        self.repository = StudentRepository()
+
+    def save_student(self, student_payload: StudentCreate):
+        if self.repository.get_student(student_payload.roll):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Roll {student_payload.roll} already exists",
+            )
+        model = Student(**student_payload.model_dump())
+        db_response = self.repository.add_student(model)
+        return self.make_response(db_response)
+
+    def get_all_students(self):
+        response_list = []
+        for student in self.repository.all_students():
+            response_list.append(self.make_response(student))
+        return response_list
+
+    def get_student(self, roll: int):
+        student = self.repository.get_student(roll)
+        if student is None:
+            raise self.not_found(roll)
+        return self.make_response(student)
+
+    def update_student(self, roll: int, student_payload: StudentUpdate):
+        payload = student_payload.model_dump(exclude_unset=True, exclude_none=True)
+        student = self.repository.update_student(roll, payload)
+        if student is None:
+            raise self.not_found(roll)
+        return self.make_response(student)
+
+    def delete_student(self, roll: int):
+        if not self.repository.delete_student(roll):
+            raise self.not_found(roll)
+        return {"message": f"Student {roll} deleted"}
+
+    # ---------- সাহায্যকারী function ----------
+    def make_response(self, student: Student):
+        response = StudentResponse.model_validate(student)
+        total = student.english_score + student.math_score + student.history_score
+        response.total = total  # নতুন
+        response.average = round(total / 3, 2)
+        response.comment = self.comment_for(response.average)
+        return response
+
+    def comment_for(self, average: float):
+        if average >= 80:
+            return "Excellent"
+        if average >= 70:
+            return "Very Good"
+        if average >= 60:
+            return "Good"
+        return "Need Improvement"
+
+    def not_found(self, roll: int):
+        return HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"No student found with roll {roll}",
+        )
+
+
+<!--======================student_model.py======================================================--->
+from sqlalchemy import Column, Integer, String
+
+from database import Base
+
+
+class Student(Base):
+    __tablename__ = "students"
+    roll = Column(Integer, primary_key=True, autoincrement=False)
+    name = Column(String(100), nullable=False)
+    age = Column(Integer, nullable=False)
+    email = Column(String(150), nullable=False)
+    session = Column(String(20), nullable=False)
+    english_score = Column(Integer, nullable=False)
+    math_score = Column(Integer, nullable=False)
+    history_score = Column(Integer, nullable=False)
+
+<!--======================student_repository.py======================================================--->
+
+from database import SessionLocal
+from model.student_model import Student
+
+
+# শুধু database-এর কাজ। "with" শেষ হলে session নিজে থেকেই বন্ধ হয়।
+class StudentRepository:
+    def add_student(self, student: Student):
+        with SessionLocal() as connection:
+            connection.add(student)
+            connection.commit()
+            connection.refresh(student)
+            return student
+
+    def all_students(self):
+        with SessionLocal() as connection:
+            return connection.query(Student).order_by(Student.roll).all()
+
+    def get_student(self, roll: int):
+        with SessionLocal() as connection:
+            return connection.query(Student).filter(Student.roll == roll).first()
+
+    def update_student(self, roll: int, student_payload: dict):
+        with SessionLocal() as connection:
+            student = connection.query(Student).filter(Student.roll == roll).first()
+            if student is None:
+                return None
+            for key, value in student_payload.items():
+                setattr(student, key, value)
+            connection.commit()
+            connection.refresh(student)
+            return student
+
+    def delete_student(self, roll: int):
+        with SessionLocal() as connection:
+            student = connection.query(Student).filter(Student.roll == roll).first()
+            if student is None:
+                return False
+            connection.delete(student)
+            connection.commit()
+            return True
+
+<!--======================student_controller.py======================================================--->
+from fastapi import APIRouter, status
+
+from schema import StudentCreate, StudentUpdate
+from service.student_service import StudentService
+
+router = APIRouter(prefix="/students", tags=["students"])
+
+
+@router.post("", status_code=status.HTTP_201_CREATED)
+def add_student(student: StudentCreate):
+    service = StudentService()
+    return service.save_student(student)
+
+
+@router.get("", status_code=status.HTTP_200_OK)
+def get_all_students():
+    service = StudentService()
+    return service.get_all_students()
+
+
+@router.get("/{roll}", status_code=status.HTTP_200_OK)
+def get_student(roll: int):
+    service = StudentService()
+    return service.get_student(roll)
+
+
+@router.patch("/{roll}", status_code=status.HTTP_200_OK)
+def update_student(roll: int, student: StudentUpdate):
+    service = StudentService()
+    return service.update_student(roll, student)
+
+
+@router.delete("/{roll}", status_code=status.HTTP_200_OK)
+def delete_student(roll: int):
+    service = StudentService()
+    return service.delete_student(roll)
+
+
+
+<!--======================index.html======================================================--->
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Student Management</title>
+
+    <!-- Bootstrap CSS (loaded from the internet) -->
+    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css">
+    <!-- Our own small styles -->
+    <link rel="stylesheet" href="style.css?v=4">
+</head>
+<body class="bg-light">
+
+    <!-- ===== Top navigation bar ===== -->
+    <nav class="navbar navbar-dark bg-primary mb-4">
+        <div class="container">
+            <span class="navbar-brand fw-bold">🎓 Student Management</span>
+            <a class="btn btn-outline-light btn-sm" href="http://127.0.0.1:8000/docs" target="_blank">API Docs</a>
+        </div>
+    </nav>
+
+    <div class="container">
+
+        <!-- ===== Message (success / error) ===== -->
+        <div id="message" class="alert d-none" role="alert"></div>
+
+        <!-- ===== Student Add / Edit Form ===== -->
+        <div class="card shadow-sm mb-4">
+            <div class="card-header bg-white">
+                <h5 class="mb-0" id="form-title">Add New Student</h5>
+            </div>
+            <div class="card-body">
+                <form id="student-form">
+                    <!-- row = one line, col-md-3 = 4 boxes per line (12 / 3 = 4) -->
+                    <div class="row g-3">
+                        <div class="col-md-3">
+                            <label for="name" class="form-label">Name</label>
+                            <input type="text" class="form-control" id="name" placeholder="e.g. Rahim" required>
+                        </div>
+                        <div class="col-md-3">
+                            <label for="age" class="form-label">Age (18-30)</label>
+                            <input type="number" class="form-control" id="age" placeholder="e.g. 20" min="18" max="30" required>
+                        </div>
+                        <div class="col-md-3">
+                            <label for="email" class="form-label">Email</label>
+                            <input type="email" class="form-control" id="email" placeholder="e.g. rahim@gmail.com" required>
+                        </div>
+                        <div class="col-md-3">
+                            <label for="roll" class="form-label">Roll</label>
+                            <input type="number" class="form-control" id="roll" placeholder="e.g. 101" required>
+                        </div>
+
+                        <div class="col-md-3">
+                            <label for="session" class="form-label">Session</label>
+                            <input type="text" class="form-control" id="session" placeholder="e.g. 2024-25" required>
+                        </div>
+                        <div class="col-md-3">
+                            <label for="english" class="form-label">English Marks (0-100)</label>
+                            <input type="number" class="form-control" id="english" placeholder="e.g. 85" min="0" max="100">
+                        </div>
+                        <div class="col-md-3">
+                            <label for="math" class="form-label">Math Marks (0-100)</label>
+                            <input type="number" class="form-control" id="math" placeholder="e.g. 90" min="0" max="100">
+                        </div>
+                        <div class="col-md-3">
+                            <label for="history" class="form-label">History Marks (0-100)</label>
+                            <input type="number" class="form-control" id="history" placeholder="e.g. 78" min="0" max="100">
+                        </div>
+                    </div>
+
+                    <div class="mt-3">
+                        <button type="submit" class="btn btn-primary" id="submit-btn">Add Student</button>
+                        <button type="button" class="btn btn-secondary d-none" id="cancel-btn" onclick="resetForm()">Cancel</button>
+                    </div>
+                </form>
+            </div>
+        </div>
+
+        <!-- ===== Find an existing student by roll ===== -->
+        <div class="card shadow-sm mb-4">
+            <div class="card-header bg-white">
+                <h5 class="mb-0">Find Existing Student</h5>
+            </div>
+            <div class="card-body">
+                <form id="find-form" class="row g-2 align-items-end">
+                    <div class="col-md-4">
+                        <label for="find-roll" class="form-label">Roll</label>
+                        <input type="number" class="form-control" id="find-roll" placeholder="e.g. 101" required>
+                    </div>
+                    <div class="col-md-3">
+                        <button type="submit" class="btn btn-outline-primary">Find Student</button>
+                    </div>
+                </form>
+                <div id="find-result" class="mt-3 d-none"></div>
+            </div>
+        </div>
+
+        <!-- ===== Student List Table ===== -->
+        <div class="card shadow-sm mb-4">
+            <div class="card-header bg-white d-flex justify-content-between align-items-center">
+                <h5 class="mb-0">All Students</h5>
+                <span class="badge bg-primary" id="total">0 students</span>
+            </div>
+            <div class="card-body p-0">
+                <!-- table-responsive = table scrolls on small screens -->
+                <div class="table-responsive">
+                    <table class="table table-hover table-striped align-middle mb-0">
+                        <thead class="table-dark">
+                            <tr>
+                                <th>Roll</th><th>Name</th><th>Age</th><th>Email</th><th>Session</th>
+                                <th>English</th><th>Math</th><th>History</th>
+                                <th>Total</th>
+                                <th>Average</th>
+                                <th>Comment</th>
+                                <th>Action</th>
+                            </tr>
+                        </thead>
+                        <tbody id="student-table">
+                            <!-- JavaScript will add the rows here -->
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+        </div>
+
+    </div>
+
+    <!-- Our JavaScript -->
+    <script src="script.js?v=5"></script>
+</body>
+</html>
+
+
+
+
+<!--======================script.js======================================================--->
+
+// ==========================================
+// script.js  ->  Calls the backend API from the frontend
+// ==========================================
+
+// Address of the backend
+const API_URL = "http://127.0.0.1:8000/students";
+
+// Remembers which roll is being edited (null means adding a new student)
+let editingRoll = null;
+
+
+// ---------- 1. Load all students and show them in the table (GET) ----------
+async function loadStudents() {
+    const response = await fetch(API_URL);
+    const students = await response.json();
+
+    const table = document.getElementById("student-table");
+    table.innerHTML = "";   // clear the old rows
+
+    // Show the total number of students
+    document.getElementById("total").innerText = students.length + " students";
+
+    // No students yet
+    if (students.length === 0) {
+        table.innerHTML = `
+            <tr>
+                <td colspan="12" class="text-center text-muted py-4">
+                    No students yet. Add one using the form above.
+                </td>
+            </tr>
+        `;
+        return;
+    }
+
+    for (const s of students) {
+        table.innerHTML += `
+            <tr>
+                <td>${s.roll}</td>
+                <td>${s.name}</td>
+                <td>${s.age}</td>
+                <td>${s.email}</td>
+                <td>${s.session}</td>
+                <td>${s.english_score}</td>
+                <td>${s.math_score}</td>
+                <td>${s.history_score}</td>
+                <td>${s.total}</td>
+                <td><strong>${s.average}</strong></td>
+                <td><span class="badge ${getBadgeColor(s.comment)}">${s.comment}</span></td>
+                <td class="text-nowrap">
+                    <button class="btn btn-warning btn-sm" onclick="editStudent(${s.roll})">Edit</button>
+                    <button class="btn btn-danger btn-sm" onclick="deleteStudent(${s.roll})">Delete</button>
+                </td>
+            </tr>
+        `;
+    }
+}
+
+
+// ---------- 2. Form submit -> Add (POST) or Update (PATCH) ----------
+document.getElementById("student-form").addEventListener("submit", async function (event) {
+    event.preventDefault();   // stop the page from reloading
+
+    // Build an object from the form data
+    const data = {
+        name: document.getElementById("name").value,
+        age: Number(document.getElementById("age").value),
+        email: document.getElementById("email").value,
+        roll: Number(document.getElementById("roll").value),
+        session: document.getElementById("session").value,
+        english_score: Number(document.getElementById("english").value),
+        math_score: Number(document.getElementById("math").value),
+        history_score: Number(document.getElementById("history").value),
+    };
+
+    let response;
+    if (editingRoll === null) {
+        // New student
+        response = await fetch(API_URL, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(data),
+        });
+    } else {
+        // Update existing student
+        response = await fetch(`${API_URL}/${editingRoll}`, {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(data),
+        });
+    }
+
+    if (response.ok) {
+        showMessage(editingRoll === null ? "Student added!" : "Student updated!", "success");
+        resetForm();
+        loadStudents();
+    } else {
+        const error = await response.json();
+        showMessage("Error: " + getErrorText(error), "danger");
+    }
+});
+
+
+// ---------- 2b. Find an existing student by roll (GET /students/{roll}) ----------
+document.getElementById("find-form").addEventListener("submit", async function (event) {
+    event.preventDefault();
+
+    const roll = document.getElementById("find-roll").value;
+    const box = document.getElementById("find-result");
+    const response = await fetch(`${API_URL}/${roll}`);
+
+    if (!response.ok) {
+        const error = await response.json();
+        box.className = "mt-3 alert alert-danger";
+        box.innerText = getErrorText(error);
+        return;
+    }
+
+    const s = await response.json();
+    box.className = "mt-3 alert alert-light border";
+    box.innerHTML = `
+        <strong>${s.name}</strong> (Roll ${s.roll}) &mdash; Age ${s.age}, ${s.email}, Session ${s.session}<br>
+        English: ${s.english_score}, Math: ${s.math_score}, History: ${s.history_score},
+        Total: <strong>${s.total}</strong>, Average: <strong>${s.average}</strong>
+        <span class="badge ${getBadgeColor(s.comment)}">${s.comment}</span>
+    `;
+});
+
+
+// ---------- 3. Edit button -> fill the form with the student's data ----------
+async function editStudent(roll) {
+    const response = await fetch(`${API_URL}/${roll}`);
+    const s = await response.json();
+
+    document.getElementById("name").value = s.name;
+    document.getElementById("age").value = s.age;
+    document.getElementById("email").value = s.email;
+    document.getElementById("roll").value = s.roll;
+    document.getElementById("session").value = s.session;
+    document.getElementById("english").value = s.english_score;
+    document.getElementById("math").value = s.math_score;
+    document.getElementById("history").value = s.history_score;
+
+    // Roll, age and session can't be updated (the API only changes name, email and marks)
+    document.getElementById("roll").disabled = true;
+    document.getElementById("age").disabled = true;
+    document.getElementById("session").disabled = true;
+
+    editingRoll = roll;
+    document.getElementById("form-title").innerText = "Edit Student (Roll " + roll + ")";
+    document.getElementById("submit-btn").innerText = "Update Student";
+    document.getElementById("submit-btn").className = "btn btn-success";
+    document.getElementById("cancel-btn").classList.remove("d-none");
+
+    window.scrollTo({ top: 0, behavior: "smooth" });   // scroll up to the form
+}
+
+
+// ---------- 4. Delete (DELETE) ----------
+async function deleteStudent(roll) {
+    if (!confirm("Delete student with roll " + roll + "?")) return;
+
+    const response = await fetch(`${API_URL}/${roll}`, { method: "DELETE" });
+
+    if (response.ok) {
+        showMessage("Student deleted!", "success");
+        loadStudents();
+    } else {
+        const error = await response.json();
+        showMessage("Error: " + getErrorText(error), "danger");
+    }
+}
+
+
+// ---------- Small helper functions ----------
+
+// Clear the form and go back to "Add" mode
+function resetForm() {
+    document.getElementById("student-form").reset();
+    document.getElementById("roll").disabled = false;
+    document.getElementById("age").disabled = false;
+    document.getElementById("session").disabled = false;
+    editingRoll = null;
+    document.getElementById("form-title").innerText = "Add New Student";
+    document.getElementById("submit-btn").innerText = "Add Student";
+    document.getElementById("submit-btn").className = "btn btn-primary";
+    document.getElementById("cancel-btn").classList.add("d-none");
+}
+
+// Show a Bootstrap alert at the top. type = "success" (green) or "danger" (red)
+function showMessage(text, type) {
+    const message = document.getElementById("message");
+    message.innerText = text;
+    message.className = "alert alert-" + type;
+
+    // Hide the message after 3 seconds
+    setTimeout(() => message.classList.add("d-none"), 3000);
+}
+
+// Pick a badge color for each comment
+function getBadgeColor(comment) {
+    if (comment === "Excellent") return "bg-success";
+    if (comment === "Very Good") return "bg-primary";
+    if (comment === "Good") return "bg-info text-dark";
+    return "bg-danger";   // Need Improvement
+}
+
+// Turn a FastAPI error into simple text
+function getErrorText(error) {
+    if (typeof error.detail === "string") return error.detail;
+    // For validation errors (e.g. age = 40)
+    return error.detail.map(e => e.loc[e.loc.length - 1] + ": " + e.msg).join(", ");
+}
+
+
+// Load the student list as soon as the page opens
+loadStudents();
+
+
+
+<!--======================style.css======================================================--->
+/* Most of the design comes from Bootstrap.
+   Only a few extra styles are written here. */
+
+.navbar-brand {
+    font-size: 1.4rem;
+}
+
+th {
+    white-space: nowrap;   /* keep table headings on one line */
+}
+
+
