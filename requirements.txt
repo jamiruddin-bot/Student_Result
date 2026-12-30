@@ -1,6 +1,6 @@
-fastapi
+ffastapi
 uvicorn
-pydantic
+pydantic[email]
 sqlalchemy
 pymysql
-
+psycopg2-binary
